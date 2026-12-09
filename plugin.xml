@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plugin name="hibiscus.mcp" version="0.1.0" class="de.fintsmcp.Plugin"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:noNamespaceSchemaLocation="http://www.willuhn.de/schema/jameica-plugin-1.0.xsd">
+
+  <description>MCP-Server für Hibiscus (Umsätze abfragen, Überweisungen ausführen)</description>
+  <url></url>
+  <homepage></homepage>
+  <license>GPL - http://www.gnu.org/copyleft/gpl.html</license>
+
+  <requires jameica="2.10.0+">
+    <import plugin="hibiscus" version="2.10.0+"/>
+  </requires>
+
+  <classfinder>
+    <include>hibiscus\.mcp\.jar</include>
+    <include>.*\.class</include>
+  </classfinder>
+</plugin>

@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Steuert den Hibiscus-MCP-Server: start, stop, status, pin, tan, logs, url."""
+import getpass
+import json
+import os
+import platform
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DIST = ROOT / "dist"
+WORKDIR = Path(os.environ.get("JAMEICA_WORKDIR", Path.home() / ".jameica"))
+CONFIG = Path(os.environ.get("FINTS_MCP_CONFIG", Path.home() / ".config/fints-mcp/config.properties"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "fints-mcp"
+PIDFILE = STATE / "daemon.pid"
+LOGFILE = STATE / "daemon.log"
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def config():
+    if not CONFIG.exists():
+        die(f"{CONFIG} fehlt - der Server wurde noch nie gestartet (fints-mcp start).")
+    props = {}
+    for line in CONFIG.read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.lstrip().startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    return props
+
+
+def base_url(props):
+    return f"http://{props.get('bind', '127.0.0.1')}:{props.get('port', '8642')}"
+
+
+def call(path, data=None, timeout=10):
+    props = config()
+    req = urllib.request.Request(base_url(props) + path, method="POST" if data is not None else "GET")
+    req.add_header("Authorization", "Bearer " + props["token"])
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode("utf-8")
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, body, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        text = e.read().decode("utf-8", "replace")
+        try:
+            text = json.loads(text).get("error", text)
+        except ValueError:
+            pass
+        die(f"Fehler: {text}")
+    except (urllib.error.URLError, OSError) as e:
+        die(f"Server nicht erreichbar ({e}). Läuft er? -> fints-mcp start")
+
+
+def pid():
+    try:
+        p = int(PIDFILE.read_text().strip())
+        os.kill(p, 0)
+        return p
+    except (OSError, ValueError):
+        return None
+
+
+def launcher_jar():
+    arch = platform.machine().lower()
+    names = ["jameica-linux-arm64.jar"] if arch in ("aarch64", "arm64") else ["jameica-linux64.jar"]
+    if sys.platform == "darwin":
+        names = ["jameica-macos-aarch64.jar", "jameica-macos64.jar"] if arch == "arm64" else ["jameica-macos64.jar"]
+    for n in names + ["jameica-linux.jar"]:
+        if (DIST / n).exists():
+            return n
+    die(f"Kein Jameica-Startarchiv in {DIST} gefunden - zuerst ./build.sh ausführen.")
+
+
+def ask_password(label):
+    """Fragt im Terminal; ohne Terminal (z. B. aus Claude Code heraus) per Dialogfenster."""
+    if sys.stdin.isatty():
+        return getpass.getpass(label + ": ")
+    for cmd in (["zenity", "--password", "--title", label], ["kdialog", "--password", label]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        except FileNotFoundError:
+            continue
+        if r.returncode != 0 or not r.stdout.strip("\n"):
+            die("Abgebrochen.")
+        return r.stdout.rstrip("\n")
+    die("Kein Terminal und kein Dialogprogramm (zenity/kdialog) vorhanden - bitte in einem Terminal starten.")
+
+
+def start(args):
+    if pid():
+        die(f"Läuft bereits (PID {pid()}).")
+    if not (DIST / "plugins/hibiscus.mcp/hibiscus.mcp.jar").exists():
+        subprocess.check_call([str(ROOT / "build.sh")])
+
+    # Hibiscus kann die Datenbank nur einmal öffnen: GUI und Server schließen sich aus.
+    others = subprocess.run(["pgrep", "-af", r"java.*jameica[^ ]*\.jar"], capture_output=True, text=True).stdout.strip()
+    if others:
+        die("Es läuft bereits ein Jameica/Hibiscus (bitte zuerst beenden):\n" + others)
+
+    cmd = ["java", "-Djava.net.preferIPv4Stack=true", "-Xmx512m", f"-Dfintsmcp.config={CONFIG}",
+           "-jar", launcher_jar(), "-d", "-n", "-f", str(WORKDIR)]
+    pass_fds = ()
+    pwcmd = os.environ.get("FINTS_MCP_PASSWORD_COMMAND")
+    if pwcmd:
+        cmd += ["-P", pwcmd]
+    else:
+        pw = os.environ.get("FINTS_MCP_PASSWORD") or ask_password("Jameica-Master-Passwort")
+        # Das Passwort liegt nur in einer anonymen Speicherdatei, nie auf der Platte
+        # und nicht in der Prozessliste.
+        fd = os.memfd_create("jameica-pw")
+        os.write(fd, pw.encode("utf-8") + b"\n")
+        os.lseek(fd, 0, os.SEEK_SET)
+        cmd += ["-w", f"/dev/fd/{fd}"]
+        pass_fds = (fd,)
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    foreground = "--foreground" in args
+    env = dict(os.environ)
+    env.pop("FINTS_MCP_PASSWORD", None)
+    if foreground:
+        for fd in pass_fds:
+            os.set_inheritable(fd, True)
+        os.chdir(DIST)
+        os.execvpe(cmd[0], cmd, env)
+
+    log = open(LOGFILE, "ab")
+    os.chmod(LOGFILE, 0o600)
+    proc = subprocess.Popen(cmd, cwd=DIST, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            pass_fds=pass_fds, start_new_session=True)
+    PIDFILE.write_text(str(proc.pid))
+    print(f"Gestartet (PID {proc.pid}), warte auf den MCP-Server ...")
+
+    for _ in range(120):
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            PIDFILE.unlink(missing_ok=True)
+            tail = subprocess.run(["tail", "-n", "25", str(LOGFILE)], capture_output=True, text=True).stdout
+            die(f"Jameica hat sich beendet (Exit {proc.returncode}). Falsches Master-Passwort?\n\n{tail}\nLog: {LOGFILE}")
+        if CONFIG.exists():
+            props = config()
+            try:
+                req = urllib.request.Request(base_url(props) + "/local/status")
+                req.add_header("Authorization", "Bearer " + props.get("token", ""))
+                urllib.request.urlopen(req, timeout=2).read()
+                print(f"Bereit: {base_url(props)}/mcp")
+                print("Einbinden in Claude Code:  fints-mcp url")
+                return
+            except (urllib.error.URLError, OSError):
+                pass
+    die(f"Der MCP-Server antwortet nicht. Log: {LOGFILE}")
+
+
+def stop(_):
+    p = pid()
+    if not p:
+        die("Läuft nicht.")
+    os.kill(p, signal.SIGTERM)
+    for _ in range(60):
+        time.sleep(0.5)
+        if not pid():
+            PIDFILE.unlink(missing_ok=True)
+            print("Beendet.")
+            return
+    die(f"PID {p} reagiert nicht auf SIGTERM.")
+
+
+def status(_):
+    p = pid()
+    if not p:
+        die("Läuft nicht.")
+    s = call("/local/status")
+    print(f"Läuft (PID {p}), {base_url(config())}/mcp")
+    print("\nBank-Zugänge:")
+    for x in s["passports"]:
+        name = x.get("bezeichnung") or ", ".join(x.get("konten") or []) or "-"
+        print(f"  {x['passport']}  BLZ {x['blz']}  PIN: {'ja' if x['pin_vorhanden'] else 'nein'}  {name}")
+    if s.get("job"):
+        print(f"\nLetzter Auftrag: {s['job']['kind']} -> {s['job']['state']}")
+        for line in s["job"].get("errors", []):
+            print("  Fehler:", line)
+    if s.get("prompt"):
+        print(f"\nOffene Rückfrage [{s['prompt']['type']}]: {s['prompt']['text']}")
+
+
+def pin(_):
+    s = call("/local/status")
+    passports = s["passports"]
+    if not passports:
+        die("In Hibiscus ist kein PIN/TAN-Zugang eingerichtet.")
+    wanted = (s.get("prompt") or {}).get("passport") if (s.get("prompt") or {}).get("type") == "pin" else None
+    if wanted:
+        choice = next(x for x in passports if x["passport"] == wanted)
+        print(f"Die Bank wartet auf die PIN für {wanted}.")
+    else:
+        for i, x in enumerate(passports, 1):
+            name = x.get("bezeichnung") or ", ".join(x.get("konten") or []) or "-"
+            print(f"  {i}) {x['passport']}  BLZ {x['blz']}  PIN: {'ja' if x['pin_vorhanden'] else 'nein'}  {name}")
+        n = input(f"Zugang [1-{len(passports)}]: ").strip()
+        if not n.isdigit() or not 1 <= int(n) <= len(passports):
+            die("Ungültige Auswahl.")
+        choice = passports[int(n) - 1]
+    value = getpass.getpass(f"PIN für {choice['passport']} (BLZ {choice['blz']}): ")
+    if not value:
+        die("Keine PIN eingegeben.")
+    save = input("Verschlüsselt im Hibiscus-Wallet speichern, damit sie Neustarts übersteht? [j/N]: ").strip().lower() in ("j", "y")
+    call("/local/pin", {"passport": choice["passport"], "pin": value, "save": save})
+    print("PIN übernommen." + (" (gespeichert)" if save else " (nur bis zum Neustart des Servers)"))
+
+
+def tan(_):
+    p = call("/local/status").get("prompt")
+    if not p:
+        die("Es ist keine Rückfrage offen.")
+    if p["type"] == "pin":
+        return pin(_)
+    print(f"[{p['type']}] {p.get('konto', '')}\n{p['text']}")
+    if p.get("image_file"):
+        print(f"Bild: {p['image_file']}")
+        subprocess.Popen(["xdg-open", p["image_file"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for o in p.get("options") or []:
+        print("  ", o)
+    if p["type"] == "vop":
+        value = "true" if input("Trotzdem ausführen? [j/N]: ").strip().lower() in ("j", "y") else "false"
+    else:
+        value = input("Eingabe: ").strip()
+    call("/local/answer", {"prompt_id": p["prompt_id"], "value": value})
+    print("Übernommen.")
+
+
+def logs(args):
+    os.execvp("tail", ["tail", "-n", "100"] + (["-f"] if "-f" in args else []) + [str(WORKDIR / "jameica.log")])
+
+
+def mcp_tool(name, arguments):
+    """Ruft ein MCP-Tool des laufenden Servers auf und liefert dessen JSON-Ergebnis."""
+    props = config()
+    req = urllib.request.Request(base_url(props) + "/mcp", method="POST")
+    req.add_header("Authorization", "Bearer " + props["token"])
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json, text/event-stream")
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}}).encode("utf-8")
+    try:
+        with urllib.request.urlopen(req, body, timeout=60) as r:
+            res = json.loads(r.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError) as e:
+        die(f"Server nicht erreichbar ({e}). Läuft er? -> fints-mcp start")
+    if "error" in res:
+        die(f"Fehler: {res['error']}")
+    return json.loads(res["result"]["content"][0]["text"])
+
+
+def import_csv(args):
+    """Trägt einen Umsatz-Export des Online-Bankings nach (apoBank- oder DKB-CSV)."""
+    import csv
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    # Das DKB-Banking rechnet Buchungsdaten in die Zeitzone des Browsers um. Liegt die
+    # westlich von Deutschland, steht im Export jeweils der Vortag: --date-shift 1.
+    shift = 0
+    if "--date-shift" in args:
+        i = args.index("--date-shift")
+        try:
+            shift = int(args[i + 1])
+        except (IndexError, ValueError):
+            die("--date-shift erwartet eine Anzahl Tage, z. B. --date-shift 1")
+        del args[i:i + 2]
+    if len(args) != 2:
+        die("Aufruf: fints-mcp import <konto_id> <datei.csv> [--dry-run] [--date-shift <tage>]")
+    konto = args[0]
+
+    def num(s):
+        return float(s.replace("\u2212", "-").replace("\u20ac", "").replace(".", "").replace(",", ".").strip())
+
+    def iso(s):
+        import datetime
+        d, m, y = s.strip().split(".")
+        day = datetime.date(2000 + int(y) if len(y) == 2 else int(y), int(m), int(d))
+        return (day + datetime.timedelta(days=shift)).isoformat()
+
+    def col(row, prefix, required=True):
+        for k, v in row.items():
+            if k and k.strip().lower().startswith(prefix):
+                return (v or "").strip()
+        if required:
+            die(f"Spalte '{prefix}...' fehlt in der Datei.")
+        return ""
+
+    raw = Path(args[1]).read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    lines = text.splitlines(keepends=True)
+    # Die DKB stellt der Tabelle einige Kopfzeilen voran.
+    start = next((i for i, l in enumerate(lines) if l.lstrip('"').lower().startswith(("buchungsdatum", "datum"))), None)
+    if start is None:
+        die("Keine Kopfzeile gefunden (erwartet 'Datum;...' oder 'Buchungsdatum;...').")
+    dkb = lines[start].lstrip('"').lower().startswith("buchungsdatum")
+
+    rows = []
+    for r in csv.DictReader(lines[start:], delimiter=";"):
+        if dkb:
+            if col(r, "status", False).lower() not in ("", "gebucht"):
+                continue
+            betrag = num(col(r, "betrag"))
+            name = col(r, "zahlungsempf") if betrag < 0 else col(r, "zahlungspflichtige")
+            rows.append({"datum": iso(col(r, "buchungsdatum")), "valuta": iso(col(r, "wertstellung")), "name": name,
+                         "zweck": col(r, "verwendungszweck"), "art": "", "betrag": betrag,
+                         "gegenkonto_iban": col(r, "iban", False)})
+        else:
+            row = {"datum": iso(col(r, "datum")), "name": col(r, "name"), "zweck": col(r, "verwendungszweck"),
+                   "art": col(r, "auftragsart"), "betrag": num(col(r, "betrag")), "saldo": num(col(r, "saldo"))}
+            if col(r, "wertstellung", False):
+                row["valuta"] = iso(col(r, "wertstellung"))
+            rows.append(row)
+    if not rows:
+        die("Die Datei enthält keine gebuchten Umsätze.")
+
+    if dkb:
+        # Der Export nennt keinen Saldo je Buchung. Er wird vom ersten schon vorhandenen
+        # Umsatz nach dem Exportzeitraum rückwärts gerechnet; Buchungen, die es schon
+        # gibt, dienen als Gegenprobe und werden nicht noch einmal übernommen.
+        lo, hi = min(r["datum"] for r in rows), max(r["datum"] for r in rows)
+        have = mcp_tool("list_transactions", {"konto_id": konto, "from": lo, "limit": 500})
+        have = next(v for v in have.values() if isinstance(v, list))
+        if len(have) >= 500:
+            die("Mehr als 500 vorhandene Umsätze im Zeitraum - bitte den Export in kleinere Zeiträume teilen.")
+        later = sorted((u for u in have if u["datum"] > hi), key=lambda u: u["datum"])
+        if not later:
+            die(f"Nach dem {hi} gibt es keinen vorhandenen Umsatz, von dem aus der Saldo berechnet werden kann. "
+                "Bitte zuerst sync_account ausführen oder einen Export mit Saldo verwenden.")
+        day = [u for u in later if u["datum"] == later[0]["datum"]]
+        # Der erste Umsatz des Tages ist der, dessen Vorsaldo kein anderer Umsatz des Tages hinterlässt.
+        heads = [u for u in day if not any(abs(u["saldo"] - u["betrag"] - o["saldo"]) < 0.005 for o in day if o is not u)]
+        # Nicht eindeutig (z. B. Ein- und Ausgang über denselben Betrag): die Bank liefert chronologisch.
+        head = heads[0] if len(heads) == 1 else min(day, key=lambda u: u["umsatz_id"])
+        running = round(head["saldo"] - head["betrag"], 2)
+        pool = {}
+        for u in have:
+            if u["datum"] <= hi:
+                pool.setdefault((u["datum"], round(u["betrag"], 2)), []).append(u)
+        new, same, differ = [], 0, 0
+        for r in rows:  # Der Export ist absteigend sortiert: neueste Buchung zuerst.
+            r["saldo"] = running
+            running = round(running - r["betrag"], 2)
+            twins = pool.get((r["datum"], round(r["betrag"], 2)))
+            if twins:
+                t = next((t for t in twins if abs(t["saldo"] - r["saldo"]) < 0.005), None)
+                if t:
+                    same += 1
+                else:
+                    differ += 1
+                    t = twins[0]
+                twins.remove(t)
+            else:
+                new.append(r)
+        print(f"Export: {len(rows)} Buchungen von {lo} bis {hi}; schon vorhanden: {same + differ} "
+              f"(Saldo stimmt bei {same}, weicht ab bei {differ})")
+        print(f"Saldo vor der ersten Buchung des Exports: {running:.2f}")
+        rows = new
+        if not rows:
+            print("Nichts zu übernehmen.")
+            return
+
+    res = call("/local/import", {"konto_id": konto, "umsaetze": rows, "dry_run": dry}, timeout=120)
+    print(f"{'Würde übernehmen' if dry else 'Übernommen'}: {res['neu']}, schon vorhanden: {res['schon_vorhanden']} (Konto {res['konto_id']})")
+
+
+def url(_):
+    props = config()
+    print("Einbinden in Claude Code (das Token gewährt Zugriff auf die Konten):\n")
+    print(f"  claude mcp add --transport http --scope user hibiscus {base_url(props)}/mcp "
+          f"--header \"Authorization: Bearer {props['token']}\"")
+
+
+COMMANDS = {"start": start, "stop": stop, "status": status, "pin": pin, "tan": tan, "logs": logs, "url": url, "import": import_csv}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        die("Aufruf: fints-mcp {start [--foreground]|stop|status|pin|tan|logs [-f]|url|import <konto_id> <csv> [--dry-run] [--date-shift <tage>]}")
+    COMMANDS[sys.argv[1]](sys.argv[2:])
