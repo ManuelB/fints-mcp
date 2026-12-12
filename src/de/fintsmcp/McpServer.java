@@ -443,6 +443,18 @@ final class McpServer
           "value", "string", "TAN bzw. gewählte Option",
           "approve", "boolean", "Entscheidung bei der Empfängerprüfung",
           "wait_seconds", "integer", WAIT);
+      tool("add_bank_access",
+          "Richtet einen neuen Bank-Zugang (PIN/TAN) ein und legt die von der Bank gemeldeten Konten in Hibiscus an. "
+        + "Nur auf ausdrücklichen Wunsch des Nutzers. Die FinTS-Adresse stammt aus der Bankenliste von Hibiscus. "
+        + "Es folgen Rückfragen (state=waiting_for_user): die PIN gibt der Nutzer im Terminal ein, dann ggf. TAN-Verfahren, "
+        + "TAN-Medium und Freigabe. Schlägt die Anmeldung fehl, wird der Zugang wieder entfernt. "
+        + "Danach mit sync_account die Umsätze abrufen.", false,
+          "blz", "string!", "Bankleitzahl (8 Ziffern; in der IBAN die Stellen 5 bis 12)",
+          "user_id", "string", "Benutzerkennung des Online-Bankings (Anmeldename bzw. Legitimations-ID), nie die PIN; "
+                             + "ohne Angabe wird nachgefragt",
+          "customer_id", "string", "Kundenkennung, falls die Bank eine eigene vergibt (Standard: wie user_id)",
+          "bezeichnung", "string", "Name des Zugangs in Hibiscus (Standard: Name der Bank)",
+          "wait_seconds", "integer", WAIT);
       tool("cancel_job", "Bricht den laufenden Bank-Auftrag ab (z.B. wenn der Nutzer keine TAN eingeben möchte).", false);
       if (Config.devTools())
         tool("dev_create_offline_account", "Nur für Tests: legt ein Offline-Konto an.", false,
@@ -632,14 +644,24 @@ final class McpServer
           return status(job);
         }
 
+        case "add_bank_access":
+        {
+          Jobs.Job job = BankSetup.start(str(args, "blz"), str(args, "user_id"), str(args, "customer_id"), str(args, "bezeichnung"));
+          Jobs.await(job, wait(args, 45));
+          return status(job);
+        }
+
         case "cancel_job":
         {
           Jobs.Job job = Jobs.current();
           if (job == null || job.finished())
             return Map.of("state", "idle", "hinweis", "Es läuft kein Auftrag.");
-          job.session.cancel();
+          job.cancel();
           Prompts.cancel();
-          Jobs.await(job, 20);
+          // Nicht Jobs.await: das kehrt schon zurück, solange die Rückfrage noch offen ist
+          long end = System.currentTimeMillis() + 20000;
+          while (!job.finished() && System.currentTimeMillis() < end)
+            Thread.sleep(100);
           return status(job);
         }
 

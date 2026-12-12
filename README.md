@@ -46,6 +46,7 @@ Unbeaufsichtigter Start: `FINTS_MCP_PASSWORD_COMMAND="secret-tool lookup service
 | `list_accounts` | Konten mit ID, IBAN, Saldo |
 | `list_transactions` | Umsätze aus dem lokalen Bestand; Filter nach Konto, Datum, Text, Richtung, Betrag, `since_id` |
 | `sync_account` | Saldo und Umsätze jetzt bei der Bank abrufen; liefert die neuen Umsätze. `from` ruft ab einem Datum erneut ab |
+| `add_bank_access` | Neuen Bank-Zugang (PIN/TAN) einrichten und dessen Konten anlegen; braucht BLZ und Benutzerkennung |
 | `create_transfer` | Überweisung anlegen (`instant=true` für Echtzeit, `date` für Termin) |
 | `execute_transfer` | Angelegte Überweisung an die Bank senden |
 | `list_transfers`, `delete_transfer` | Angelegte Überweisungen ansehen bzw. löschen |
@@ -75,4 +76,7 @@ Konfiguration: `~/.config/fints-mcp/config.properties` (wird beim ersten Start a
   verworfen (keine Wiederholung mit falscher PIN).
 - Das Master-Passwort wird über eine anonyme Speicherdatei übergeben – nicht per Kommandozeile, nicht auf Platte.
 - Weicht bei der Empfängerprüfung (VoP) der Name ab, wird nachgefragt; nur exakte Treffer laufen ohne Rückfrage durch.
-- Neue Bank-Zugänge, Schlüsselwechsel und Chipkarten bleiben der Hibiscus-Oberfläche vorbehalten.
+- `add_bank_access` nimmt keine FinTS-Adresse entgegen, sie stammt immer aus der Bankenliste von Hibiscus. So lässt sich
+  die PIN nicht an einen fremden Server umlenken. Schlägt die erste Anmeldung fehl, wird der Zugang wieder entfernt.
+- Der Hibiscus-Oberfläche vorbehalten bleiben: Banken ohne hinterlegte FinTS-Adresse, ein zweiter Zugang mit derselben
+  BLZ (er muss den Konten fest zugeordnet werden), Schlüsselwechsel und Chipkarten.

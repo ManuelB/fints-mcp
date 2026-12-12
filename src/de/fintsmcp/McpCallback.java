@@ -248,7 +248,7 @@ public class McpCallback extends AbstractHibiscusHBCICallback
 
         case NEED_PT_DECOUPLED_RETRY:
           Jobs.notice("Warte weiter auf die Freigabe in der Banking-App");
-          if (session != null && session.getStatus() == de.willuhn.util.ProgressMonitor.STATUS_CANCEL)
+          if (Jobs.current() != null && Jobs.current().cancelled())
             throw new OperationCanceledException("Abgebrochen");
           return;
 
@@ -317,8 +317,25 @@ public class McpCallback extends AbstractHibiscusHBCICallback
         case CLOSE_CONNECTION:
           return;
 
+        case NEED_COUNTRY:
+        case NEED_BLZ:
+        case NEED_HOST:
+        case NEED_PORT:
+        case NEED_FILTER:
+        case NEED_USERID:
+        case NEED_CUSTOMERID:
+        {
+          // Nur beim Anlegen eines neuen Bank-Zugangs
+          Jobs.Job job = Jobs.current();
+          String value = job instanceof BankSetup && !job.finished() ? ((BankSetup) job).answer(reason) : null;
+          if (value == null)
+            throw new HBCI_Exception("Angabe zum Bank-Zugang fehlt: " + msg);
+          set(retData, value);
+          return;
+        }
+
         default:
-          // Neue Bank-Zugänge, Schlüsselwechsel, Chipkarten: das bleibt der GUI vorbehalten
+          // Schlüsselwechsel, Chipkarten: das bleibt der GUI vorbehalten
           Logger.error("unsupported callback reason " + reason + ": " + msg);
           throw new HBCI_Exception("Rückfrage der Bank wird im MCP-Server nicht unterstützt (Grund " + reason + "): " + msg
               + " - bitte einmal in der Hibiscus-Oberfläche erledigen");
@@ -328,6 +345,8 @@ public class McpCallback extends AbstractHibiscusHBCICallback
     {
       if (session != null)
         session.cancel();
+      else if (Jobs.current() instanceof BankSetup)
+        Jobs.current().cancel(); // HBCI4Java reicht die Ursache nicht immer durch
       throw oce;
     }
     catch (RuntimeException re)

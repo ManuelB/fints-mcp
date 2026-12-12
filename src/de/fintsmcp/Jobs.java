@@ -13,15 +13,15 @@ import de.willuhn.jameica.hbci.synchronize.jobs.SynchronizeJob;
 import de.willuhn.util.ProgressMonitor;
 
 /**
- * Verwaltet den jeweils einen laufenden Bank-Auftrag (Abruf oder Überweisung).
+ * Verwaltet den jeweils einen laufenden Bank-Auftrag (Abruf, Überweisung, neuer Zugang).
  * Hibiscus führt Aufträge im Hintergrund aus; hier wird ihr Zustand beobachtet.
  */
 final class Jobs
 {
-  static final class Job
+  static class Job
   {
     final String id = UUID.randomUUID().toString().substring(0, 8);
-    final String kind;            // sync | transfer
+    final String kind;            // sync | transfer | add_bank_access
     final String kontoId;
     final String transferId;
     final int lastUmsatzId;       // höchste Umsatz-ID vor dem Abruf
@@ -48,13 +48,19 @@ final class Jobs
       return gone && (terminal || System.currentTimeMillis() - this.started > 3000);
     }
 
+    int status()              { return this.session.getStatus(); }
+    boolean cancelled()       { return status() == ProgressMonitor.STATUS_CANCEL; }
+    void cancel()             { this.session.cancel(); }
+    List<String> errors()     { return this.session.getErrors(); }
+    List<String> warnings()   { return this.session.getWarnings(); }
+
     String state()
     {
       if (!finished())
         return Prompts.current() != null ? "waiting_for_user" : "running";
-      switch (this.session.getStatus())
+      switch (status())
       {
-        case ProgressMonitor.STATUS_DONE:   return this.session.getErrors().isEmpty() ? "done" : "done_with_errors";
+        case ProgressMonitor.STATUS_DONE:   return errors().isEmpty() ? "done" : "done_with_errors";
         case ProgressMonitor.STATUS_CANCEL: return "cancelled";
         default:                            return "error";
       }
@@ -65,7 +71,7 @@ final class Jobs
       Map<String, Object> m = new LinkedHashMap<>();
       m.put("job_id", id);
       m.put("kind", kind);
-      m.put("konto_id", kontoId);
+      if (kontoId != null) m.put("konto_id", kontoId);
       if (transferId != null) m.put("transfer_id", transferId);
       String state = state();
       m.put("state", state);
@@ -74,8 +80,8 @@ final class Jobs
         m.put("prompt", p.toMap());
       else if (notice != null && state.equals("running"))
         m.put("notice", notice);
-      if (!session.getErrors().isEmpty()) m.put("errors", new ArrayList<>(session.getErrors()));
-      if (!session.getWarnings().isEmpty()) m.put("warnings", new ArrayList<>(session.getWarnings()));
+      if (!errors().isEmpty()) m.put("errors", new ArrayList<>(errors()));
+      if (!warnings().isEmpty()) m.put("warnings", new ArrayList<>(warnings()));
       synchronized (log)
       {
         if (!log.isEmpty()) m.put("log", new ArrayList<>(log));
@@ -102,12 +108,24 @@ final class Jobs
   /** Startet den Auftrag. Es läuft immer nur einer gleichzeitig. */
   static synchronized Job start(Job job, SynchronizeBackend backend, List<SynchronizeJob> jobs) throws Exception
   {
-    if (busy())
-      throw new IllegalStateException("Es läuft bereits ein Auftrag (job_id " + current.id + "). Erst get_status abwarten oder cancel_job aufrufen.");
+    checkIdle();
     job.backend = backend;
     job.session = backend.execute(jobs);
     current = job;
     return job;
+  }
+
+  /** Meldet einen Auftrag an, der nicht über die Synchronisierung von Hibiscus läuft. */
+  static synchronized void start(Job job)
+  {
+    checkIdle();
+    current = job;
+  }
+
+  private static void checkIdle()
+  {
+    if (busy())
+      throw new IllegalStateException("Es läuft bereits ein Auftrag (job_id " + current.id + "). Erst get_status abwarten oder cancel_job aufrufen.");
   }
 
   /** Wartet, bis der Auftrag fertig ist, eine Rückfrage ansteht oder die Zeit abläuft. */
@@ -127,6 +145,7 @@ final class Jobs
     Job j = current;
     if (j == null || text == null)
       return;
+    text = text.replaceAll("\\n\\s+(at |\\.\\.\\. )[^\\n]*", ""); // Stacktraces stehen im Jameica-Log
     synchronized (j.log)
     {
       j.log.add(text);

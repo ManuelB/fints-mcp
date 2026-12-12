@@ -24,7 +24,7 @@ final class Prompts
   static final class Prompt
   {
     final String id = UUID.randomUUID().toString().substring(0, 8);
-    final String type;            // tan | phototan | qrtan | chiptan | vop | choice | pin
+    final String type;            // tan | phototan | qrtan | chiptan | vop | choice | pin | login
     final String text;
     String passport;
     String konto;
@@ -63,6 +63,9 @@ final class Prompts
         case "pin":
           return "Die PIN darf nicht über den Chat laufen. Der Nutzer muss im Terminal `bin/fints-mcp pin` ausführen; "
                + "danach get_status aufrufen.";
+        case "login":
+          return "Den Nutzer fragen, dann answer_prompt mit value=<Benutzerkennung>. Möchte er sie nicht im Chat nennen: "
+               + "im Terminal `bin/fints-mcp tan`, danach get_status aufrufen. Niemals die PIN erfragen.";
         case "vop":
           return "Dem Nutzer das Ergebnis der Empfängerprüfung zeigen und ausdrücklich fragen. "
                + "Dann answer_prompt mit approve=true oder approve=false.";
